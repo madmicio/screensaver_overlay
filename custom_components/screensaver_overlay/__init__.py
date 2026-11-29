@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 import logging
 import math
@@ -25,6 +25,11 @@ try:
 except ImportError:
     StaticPathConfig = None
 
+from .browser_store import (
+    async_load_browser_data,
+    build_effective_config,
+    build_entry_config,
+)
 from .const import (
     ADAPTIVE_BRIGHTNESS_FILTER_NEW_WEIGHT,
     ADAPTIVE_BRIGHTNESS_FILTER_OLD_WEIGHT,
@@ -82,6 +87,7 @@ from .const import (
     PANEL_URL,
     STATIC_URL_PATH,
 )
+from .doorbell import DEFAULT_DOORBELL_TIMEOUT, DoorbellConfig, DoorbellRuntime
 from .websocket_api import async_register_websocket_api
 
 _LOGGER = logging.getLogger(__name__)
@@ -163,6 +169,8 @@ class ClientRuntimeState:
     adaptive_unsub: CALLBACK_TYPE | None = None
     adaptive_filtered_lux: float | None = None
     adaptive_last_applied_value: float | None = None
+    screen_power_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    doorbell_wake_task: asyncio.Task | None = None
 
 
 class ScreensaverOverlayRuntime:
@@ -174,6 +182,89 @@ class ScreensaverOverlayRuntime:
         self.entry = entry
         self._client_states: dict[str, ClientRuntimeState] = {}
         self._state_listeners: list[CALLBACK_TYPE] = []
+        self.doorbell = DoorbellRuntime(hass, self._doorbell_session_changed)
+
+    async def async_refresh_doorbell(self, browser_data: dict | None = None) -> None:
+        """Apply shared entities and the current browser opt-ins."""
+        config = build_entry_config(self.entry)
+        trigger = config.get("doorbell_trigger_entity")
+        camera = config.get("doorbell_camera_entity")
+        if not trigger or not camera:
+            self.doorbell.configure(None, {})
+            return
+
+        if browser_data is None:
+            browser_data = await async_load_browser_data(self.hass)
+        clients = {}
+        for client_id, client in browser_data["clients"].items():
+            if client["doorbell_enabled"]:
+                clients[client_id] = build_effective_config(
+                    config,
+                    browser_data,
+                    client_id,
+                    include_device_config=True,
+                    allow_disabled_client=True,
+                )
+        self.doorbell.configure(
+            DoorbellConfig(
+                trigger,
+                camera,
+                config.get("doorbell_presence_entity") or "",
+                config.get("doorbell_timeout") or DEFAULT_DOORBELL_TIMEOUT,
+            ),
+            clients,
+        )
+
+    @callback
+    def _doorbell_session_changed(self, client_id: str, config: dict, active: bool) -> None:
+        state = self._state_for(client_id)
+        if active:
+            self._cancel_screen_off(state)
+            if self._has_screen_control(config) and state.doorbell_wake_task is None:
+                state.doorbell_wake_task = self.hass.async_create_task(
+                    self._async_wake_for_doorbell(client_id, state, config)
+                )
+            return
+
+        if state.doorbell_wake_task is not None:
+            state.doorbell_wake_task.cancel()
+            state.doorbell_wake_task = None
+        if state.config and not state.screen_sleeping:
+            self._schedule_screen_off(client_id, state)
+
+    async def _async_wake_for_doorbell(
+        self, client_id: str, state: ClientRuntimeState, config: dict
+    ) -> None:
+        """Wake a sleeping display even if its webview is suspended."""
+        try:
+            async with state.screen_power_lock:
+                screen_switch = self._screen_switch(config)
+                switch_state = self.hass.states.get(screen_switch) if screen_switch else None
+                fully_rest = self._has_fully_rest_config(config)
+                screen_on = bool(switch_state and switch_state.state == "on")
+                fully_saver_on = False
+                if not state.screen_sleeping and fully_rest:
+                    info = await self._async_read_fully_device_info(config)
+                    if isinstance(info, dict):
+                        power = info.get("screenOn", info.get("isScreenOn"))
+                        if power is not None:
+                            screen_on = power in (True, "true", "on")
+                        fully_saver_on = info.get(
+                            "isInScreensaver", info.get("currentFragment") == "screensaver"
+                        ) in (True, "true", "on")
+                if state.screen_sleeping:
+                    screen_on = False
+
+                if not screen_on:
+                    await self._async_set_screen_power(config, True)
+                state.screen_sleeping = False
+                if fully_rest and (not screen_on or fully_saver_on):
+                    await self._async_restore_fully_after_screen_wake(config)
+        except HomeAssistantError:
+            _LOGGER.exception("Could not wake browser %s for the doorbell", client_id)
+        finally:
+            if state.doorbell_wake_task is asyncio.current_task():
+                state.doorbell_wake_task = None
 
     @property
     def config(self) -> dict:
@@ -485,6 +576,7 @@ class ScreensaverOverlayRuntime:
 
     async def async_unload(self) -> None:
         """Unload runtime listeners and timers."""
+        self.doorbell.configure(None, {})
         for state in list(self._client_states.values()):
             state.active = False
             state.screen_sleeping = False
@@ -509,7 +601,12 @@ class ScreensaverOverlayRuntime:
         config = state.config or self.config
         screen_off_timeout = self._screen_off_timeout(config)
 
-        if not state.active or not self._has_screen_control(config) or screen_off_timeout <= 0:
+        if (
+            not state.active
+            or self.doorbell.is_active(client_id)
+            or not self._has_screen_control(config)
+            or screen_off_timeout <= 0
+        ):
             return
 
         if not self._motion_allows_screen_off(config):
@@ -524,25 +621,30 @@ class ScreensaverOverlayRuntime:
     async def _async_turn_screen_off(self, client_id: str | None, now) -> None:
         state = self._state_for(client_id)
         state.screen_off_unsub = None
-        config = state.config or self.config
-        if not state.active or not self._has_screen_control(config):
-            return
+        async with state.screen_power_lock:
+            config = state.config or self.config
+            if not state.active or self.doorbell.is_active(client_id):
+                return
+            if (
+                not self._has_screen_control(config)
+                or not self._motion_allows_screen_off(config)
+            ):
+                return
 
-        if not self._motion_allows_screen_off(config):
-            return
-
-        self.hass.bus.async_fire(
-            f"{DOMAIN}_screen_sleep",
-            {
-                "client_id": str(client_id or ""),
-                "screen_control": "fully_rest"
-                if self._has_fully_rest_config(config)
-                else self._screen_switch(config),
-            },
-        )
-        await asyncio.sleep(0.2)
-        await self._async_set_screen_power(config, False)
-        state.screen_sleeping = True
+            self.hass.bus.async_fire(
+                f"{DOMAIN}_screen_sleep",
+                {
+                    "client_id": str(client_id or ""),
+                    "screen_control": "fully_rest"
+                    if self._has_fully_rest_config(config)
+                    else self._screen_switch(config),
+                },
+            )
+            await asyncio.sleep(0.2)
+            if not state.active or self.doorbell.is_active(client_id):
+                return
+            await self._async_set_screen_power(config, False)
+            state.screen_sleeping = True
 
     @callback
     def _ensure_motion_listener(
@@ -1061,7 +1163,7 @@ class ScreensaverOverlayRuntime:
             domain,
             "turn_on" if turn_on else "turn_off",
             {"entity_id": screen_switch},
-            blocking=False,
+            blocking=True,
         )
 
     async def _async_restore_fully_after_screen_wake(self, config: dict) -> None:
@@ -1143,7 +1245,11 @@ class ScreensaverOverlayRuntime:
     async def _async_motion_changed(self, client_id: str | None, event: Event) -> None:
         state = self._state_for(client_id)
         config = state.config or self.config
-        if not state.active or not self._has_screen_control(config):
+        if (
+            not state.active
+            or self.doorbell.is_active(client_id)
+            or not self._has_screen_control(config)
+        ):
             return
 
         new_state = event.data.get("new_state")
@@ -1257,7 +1363,13 @@ async def async_setup_entry(
     """Set up Screensaver Overlay from a config entry."""
     await _async_register_frontend_and_api(hass)
     hass.data.setdefault(DOMAIN, {})
-    hass.data[DOMAIN][entry.entry_id] = ScreensaverOverlayRuntime(hass, entry)
+    runtime = hass.data[DOMAIN][entry.entry_id] = ScreensaverOverlayRuntime(hass, entry)
+    await runtime.async_refresh_doorbell()
+
+    async def refresh_doorbell(_hass: HomeAssistant, _entry: ConfigEntry) -> None:
+        await runtime.async_refresh_doorbell()
+
+    entry.async_on_unload(entry.add_update_listener(refresh_doorbell))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 

@@ -9,6 +9,7 @@ const VISIBILITY_KEYS = [
 ];
 const GLOBAL_DEFAULTS = {
   overlay_idle_timeout: 60,
+  doorbell_timeout: 60,
   limit_to_dashboards: false,
   background_images: [],
   background_carousel_interval: 60,
@@ -53,6 +54,12 @@ const BACKGROUND_UPLOAD_TYPES = ["image/jpeg", "image/png", "image/webp", "image
 const BACKGROUND_UPLOAD_EXTENSIONS = [".jpg", ".jpeg", ".png", ".webp", ".gif"];
 const PANEL_TRANSLATIONS = {
   en: {
+    doorbell: "Doorbell",
+    doorbellTrigger: "Doorbell press entity",
+    doorbellCamera: "Live camera",
+    doorbellPresence: "Outdoor presence sensor (optional)",
+    doorbellTimeout: "Fallback timeout (seconds)",
+    doorbellEnabled: "Show doorbell on this browser",
     addEntity: "Add entity",
     backgroundAlwaysBlack:
       "This browser always uses a black background, even when images are selected globally.",
@@ -214,6 +221,12 @@ const PANEL_TRANSLATIONS = {
     yes: "Yes",
   },
   it: {
+    doorbell: "Videocitofono",
+    doorbellTrigger: "Entità della suonata",
+    doorbellCamera: "Telecamera live",
+    doorbellPresence: "Sensore di presenza esterno (facoltativo)",
+    doorbellTimeout: "Timeout di riserva (secondi)",
+    doorbellEnabled: "Mostra il videocitofono su questo browser",
     addEntity: "Aggiungi entita",
     backgroundAlwaysBlack:
       "Questo browser usa sempre sfondo nero, anche se globalmente sono selezionate immagini.",
@@ -653,6 +666,7 @@ class ScreensaverOverlayPanel extends HTMLElement {
       name: client.name || client.id,
       enabled: !!client.enabled,
       expose_binary_sensor: !!client.expose_binary_sensor,
+      doorbell_enabled: !!client.doorbell_enabled,
       overrides: { ...(client.overrides || {}) },
     };
   }
@@ -1236,6 +1250,25 @@ class ScreensaverOverlayPanel extends HTMLElement {
             <div class="muted">${this._html(this._t("globalSettingsHelp"))}</div>
           </div>
           <button id="save-global-config" ${this._saving ? "disabled" : ""}>${this._html(this._t("saveGlobalSettings"))}</button>
+        </div>
+        <h3>${this._html(this._t("doorbell"))}</h3>
+        <div class="grid">
+          <label>
+            ${this._html(this._t("doorbellTrigger"))}
+            ${this._renderEntityPicker("doorbell-trigger", config.doorbell_trigger_entity, ["binary_sensor", "event"])}
+          </label>
+          <label>
+            ${this._html(this._t("doorbellCamera"))}
+            ${this._renderEntityPicker("doorbell-camera", config.doorbell_camera_entity, "camera")}
+          </label>
+          <label>
+            ${this._html(this._t("doorbellPresence"))}
+            ${this._renderEntityPicker("doorbell-presence", config.doorbell_presence_entity, "binary_sensor")}
+          </label>
+          <label>
+            ${this._html(this._t("doorbellTimeout"))}
+            <input id="doorbell-timeout" type="number" min="1" max="86400" step="1" value="${this._html(config.doorbell_timeout)}" />
+          </label>
         </div>
         <h3>${this._html(this._t("behavior"))}</h3>
         <div class="grid">
@@ -2202,6 +2235,10 @@ class ScreensaverOverlayPanel extends HTMLElement {
               } />
               ${this._html(this._t("binarySensor"))}
             </label>
+            <label class="checkbox">
+              <input id="client-doorbell-enabled" type="checkbox" ${draft.doorbell_enabled ? "checked" : ""} />
+              ${this._html(this._t("doorbellEnabled"))}
+            </label>
             <div>
               <div class="muted">Client ID</div>
               <div>${this._html(client.id)}</div>
@@ -2821,6 +2858,13 @@ class ScreensaverOverlayPanel extends HTMLElement {
     bindChange("#client-expose-binary-sensor", (ev) =>
       this._setDraftValue("expose_binary_sensor", ev.target.checked)
     );
+    bindChange("#client-doorbell-enabled", (ev) =>
+      this._setDraftValue("doorbell_enabled", ev.target.checked)
+    );
+    bindValueChanged("#doorbell-trigger", (value) => this._setGlobalValue("doorbell_trigger_entity", value));
+    bindValueChanged("#doorbell-camera", (value) => this._setGlobalValue("doorbell_camera_entity", value));
+    bindValueChanged("#doorbell-presence", (value) => this._setGlobalValue("doorbell_presence_entity", value));
+    bindInput("#doorbell-timeout", (ev) => this._setGlobalValue("doorbell_timeout", ev.target.value));
     bindInput("#global-overlay-idle-timeout", (ev) =>
       this._setGlobalValue("overlay_idle_timeout", this._numberOrEmpty(ev.target.value))
     );

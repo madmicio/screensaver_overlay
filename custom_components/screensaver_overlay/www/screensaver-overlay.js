@@ -6,6 +6,8 @@ const DEFAULT_WEATHER_ICON_SIZE = 27;
 const DEFAULT_WEATHER_DESCRIPTION_TEXT_SIZE = 1.8;
 const DEFAULT_BACKGROUND_CAROUSEL_INTERVAL = 60;
 const DEFAULT_HOURLY_FORECAST_BACKGROUND_OPACITY = 70;
+const HOURLY_FORECAST_RETRY_MS = 30000;
+const FORECAST_HOUR_MS = 60 * 60 * 1000;
 const BURN_IN_PADDING_TOTAL = 60;
 const BURN_IN_PADDING_MAX = 30;
 const BURN_IN_PADDING_STEP = 5;
@@ -28,9 +30,16 @@ if (!window.__screensaverOverlayComponentInstalled) {
   let pageAllowedCheckTimer = undefined;
   let stateRenderTimer = undefined;
   let stateChangedUnsub = undefined;
-  let forecastUnsub = undefined;
+  let forecastSubscription = null;
+  let forecastRetryTimer = undefined;
+  let forecastWeatherEntity = null;
   let wakeEventUnsub = undefined;
   let sleepEventUnsub = undefined;
+  let doorbellSession = null;
+  let doorbellDialog = null;
+  let doorbellTimer = undefined;
+  let doorbellPlayerTimer = undefined;
+  let dismissedDoorbellId = null;
   let config = null;
   let events = [];
   let hourlyForecast = [];
@@ -889,39 +898,107 @@ if (!window.__screensaverOverlayComponentInstalled) {
     return weatherIconsDay[condition] || "unknown";
   };
 
-  const subscribeHourlyForecast = async () => {
-    const hass = getHass();
-    const weatherEntity = getWeatherEntity();
+  const usableForecastHours = (forecast) => {
+    const now = Date.now();
+    return Array.isArray(forecast)
+      ? forecast.filter((hour) => Date.parse(hour?.datetime) + FORECAST_HOUR_MS > now)
+      : [];
+  };
 
-    if (!hass?.connection || forecastUnsub !== undefined || !weatherEntity) {
-      return;
+  const clearForecastRetry = () => {
+    if (forecastRetryTimer !== undefined) {
+      window.clearTimeout(forecastRetryTimer);
+      forecastRetryTimer = undefined;
     }
+  };
 
+  const scheduleForecastRetry = () => {
+    if (forecastRetryTimer !== undefined) return;
+    forecastRetryTimer = window.setTimeout(() => {
+      forecastRetryTimer = undefined;
+      void subscribeHourlyForecast({ restart: true });
+    }, HOURLY_FORECAST_RETRY_MS);
+  };
+
+  const releaseForecastSubscription = async (unsubscribe) => {
     try {
-      forecastUnsub = await hass.connection.subscribeMessage(
+      await unsubscribe?.();
+    } catch (err) {
+      console.debug("screensaver-overlay could not unsubscribe from hourly forecast", err);
+    }
+  };
+
+  const unsubscribeHourlyForecast = () => {
+    clearForecastRetry();
+    const previous = forecastSubscription;
+    forecastSubscription = null;
+    void releaseForecastSubscription(previous?.unsubscribe);
+  };
+
+  const subscribeHourlyForecast = async ({ restart = false } = {}) => {
+    const weatherEntity = (isBlockVisible("show_hourly_forecast") && getWeatherEntity()) || null;
+    if (weatherEntity !== forecastWeatherEntity) {
+      unsubscribeHourlyForecast();
+      forecastWeatherEntity = weatherEntity;
+      hourlyForecast = [];
+      forecastTimeCache.clear();
+    }
+    if (!isVisible || !weatherEntity) return;
+
+    const connection = getHass()?.connection;
+    if (!restart && forecastSubscription && forecastSubscription.connection === connection) return;
+
+    unsubscribeHourlyForecast();
+    hourlyForecast = usableForecastHours(hourlyForecast);
+    updateForecast();
+    scheduleForecastRetry();
+    if (!connection || connection.connected === false) return;
+
+    const subscription = { connection, emptyUpdate: false };
+    forecastSubscription = subscription;
+    try {
+      const unsubscribe = await connection.subscribeMessage(
         (event) => {
-          hourlyForecast = event?.forecast || [];
-          updateForecast(hass);
+          if (forecastSubscription !== subscription) return;
+          const fresh = usableForecastHours(event?.forecast);
+          subscription.emptyUpdate = fresh.length === 0;
+          if (subscription.emptyUpdate) {
+            hourlyForecast = usableForecastHours(hourlyForecast);
+            scheduleForecastRetry();
+          } else {
+            hourlyForecast = fresh;
+            clearForecastRetry();
+          }
+          updateForecast();
         },
         {
           type: "weather/subscribe_forecast",
           forecast_type: "hourly",
           entity_id: weatherEntity,
-        }
+        },
+        // Retry explicitly on ready so a failed reconnect can also be retried.
+        { resubscribe: false }
       );
+      if (forecastSubscription === subscription) {
+        subscription.unsubscribe = unsubscribe;
+      } else {
+        void releaseForecastSubscription(unsubscribe);
+      }
     } catch (err) {
-      hourlyForecast = [];
+      if (forecastSubscription !== subscription) return;
+      forecastSubscription = null;
+      if (err?.code === "forecast_not_supported") {
+        clearForecastRetry();
+      } else {
+        scheduleForecastRetry();
+      }
       console.warn("screensaver-overlay failed to subscribe to hourly forecast", err);
     }
   };
 
-  const unsubscribeHourlyForecast = () => {
-    if (forecastUnsub !== undefined) {
-      forecastUnsub();
-      forecastUnsub = undefined;
-    }
-    hourlyForecast = [];
-    forecastTimeCache.clear();
+  const resumeHourlyForecast = () => {
+    const cacheExpired = hourlyForecast.length > 0 && !usableForecastHours(hourlyForecast).length;
+    void subscribeHourlyForecast({ restart: forecastSubscription?.emptyUpdate || cacheExpired });
   };
 
   const renderValues = (hass) =>
@@ -1374,7 +1451,7 @@ if (!window.__screensaverOverlayComponentInstalled) {
   };
 
   const applyScreenSleepShield = () => {
-    if (!overlay || !content || !isVisible) {
+    if (!overlay || !content || !isVisible || doorbellSession) {
       return;
     }
     console.debug("screensaver-overlay sleep shield applied");
@@ -1561,6 +1638,210 @@ if (!window.__screensaverOverlayComponentInstalled) {
     }
   };
 
+  const removeDoorbellDialog = () => {
+    window.clearInterval(doorbellPlayerTimer);
+    doorbellPlayerTimer = undefined;
+    doorbellDialog?.close();
+    doorbellDialog?.remove();
+    doorbellDialog = null;
+  };
+
+  const sendDoorbellDismiss = async (sessionId) => {
+    try {
+      await getHass()?.connection.sendMessagePromise({
+        type: "screensaver_overlay/dismiss_doorbell",
+        client_id: clientId,
+        session_id: sessionId,
+      });
+    } catch (err) {
+      console.warn("screensaver-overlay could not dismiss the doorbell session", err);
+    }
+  };
+
+  const dismissDoorbell = () => {
+    if (!doorbellSession) return;
+    dismissedDoorbellId = doorbellSession.id;
+    updateDoorbellSession(null);
+    void sendDoorbellDismiss(dismissedDoorbellId);
+  };
+
+  const openDoorbellDialog = async (camera) => {
+    const dialog = document.createElement("dialog");
+    dialog.id = "screensaver-overlay-doorbell";
+    dialog.setAttribute("aria-labelledby", "screensaver-overlay-doorbell-title");
+    dialog.innerHTML = `
+      <style>
+        #screensaver-overlay-doorbell[open] {
+          position: fixed;
+          inset: 0;
+          box-sizing: border-box;
+          margin: 0;
+          padding: clamp(12px, 2vw, 24px);
+          width: 100%;
+          height: 100%;
+          max-width: none;
+          max-height: none;
+          display: grid;
+          grid-template-rows: minmax(0, 1fr) auto;
+          gap: 12px;
+          background: #0c0e12;
+          color: #fff;
+          border: 0;
+        }
+        #screensaver-overlay-doorbell .doorbell-stage {
+          display: grid;
+          place-items: center;
+          overflow: hidden;
+        }
+        #screensaver-overlay-doorbell .doorbell-player {
+          width: min(100%, calc((100vh - 7rem) * 4 / 3));
+        }
+        #screensaver-overlay-doorbell .doorbell-player > * {
+          display: block;
+        }
+        #screensaver-overlay-doorbell .doorbell-toolbar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+        }
+        #screensaver-overlay-doorbell h2 {
+          margin: 0;
+          font-size: 1.25rem;
+        }
+        #screensaver-overlay-doorbell button {
+          min-height: 48px;
+          padding: 0 20px;
+          border: 1px solid #737d8c;
+          border-radius: 8px;
+          background: #272e3a;
+          color: #fff;
+          font: inherit;
+          cursor: pointer;
+        }
+      </style>
+      <div class="doorbell-stage">
+        <div class="doorbell-player" hidden></div>
+        <div class="doorbell-status" role="status"></div>
+      </div>
+      <div class="doorbell-toolbar">
+        <h2 id="screensaver-overlay-doorbell-title"></h2>
+        <button type="button" autofocus></button>
+      </div>
+    `;
+    const italian = getHass()?.language?.startsWith("it");
+    const loading = italian ? "Connessione alla telecamera…" : "Connecting to camera…";
+    const unavailable = italian ? "Video non disponibile" : "Video unavailable";
+    const player = dialog.querySelector(".doorbell-player");
+    const status = dialog.querySelector(".doorbell-status");
+    const close = dialog.querySelector("button");
+    dialog.querySelector("h2").textContent = italian ? "Videocitofono" : "Doorbell";
+    close.textContent = italian ? "Chiudi" : "Close";
+    close.addEventListener("click", dismissDoorbell);
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      dismissDoorbell();
+    });
+    doorbellDialog = dialog;
+    // Camera streams consume context from the Home Assistant app root.
+    document.querySelector("home-assistant").shadowRoot.appendChild(dialog);
+    dialog.showModal();
+
+    let card = null;
+    let failed = false;
+    const loadStarted = Date.now();
+    const updatePlayer = () => {
+      const hass = getHass();
+      const cameraState = hass?.states?.[camera]?.state;
+      const available = cameraState && !["unavailable", "unknown", "off"].includes(cameraState);
+      const ready = Boolean(card && available && !failed);
+      player.hidden = !ready;
+      status.hidden = ready;
+      const message = failed || !available || Date.now() - loadStarted >= 10000
+        ? unavailable : loading;
+      if (status.textContent !== message) status.textContent = message;
+      if (card && hass && card.hass !== hass) card.hass = hass;
+    };
+    updatePlayer();
+    doorbellPlayerTimer = window.setInterval(updatePlayer, 1000);
+    try {
+      const cardConfig = {
+        type: "picture-entity",
+        entity: camera,
+        camera_view: "live",
+        aspect_ratio: "4:3",
+        show_name: false,
+        show_state: false,
+        tap_action: { action: "none" },
+        hold_action: { action: "none" },
+        double_tap_action: { action: "none" },
+      };
+      const tag = "hui-picture-entity-card";
+      let element;
+      if (customElements.get(tag)) {
+        element = document.createElement(tag);
+        element.setConfig(cardConfig);
+      } else {
+        const helpers = await window.loadCardHelpers();
+        if (doorbellDialog !== dialog) return;
+        element = await helpers.createCardElement(cardConfig);
+        if (element.localName !== tag) throw new Error("Could not create the camera card");
+        await customElements.whenDefined(tag);
+      }
+      if (doorbellDialog !== dialog) return;
+      card = element;
+      player.appendChild(card);
+      updatePlayer();
+    } catch (err) {
+      failed = true;
+      if (doorbellDialog === dialog) updatePlayer();
+      console.warn("screensaver-overlay could not load the doorbell camera", err);
+    }
+  };
+
+  const updateDoorbellSession = (session) => {
+    window.clearTimeout(doorbellTimer);
+    doorbellTimer = undefined;
+    const previous = doorbellSession;
+    const timeout = session?.timeout_remaining_ms;
+    if (timeout === 0) session = null;
+    doorbellSession = session;
+    if (!session) {
+      removeDoorbellDialog();
+      if (previous) {
+        if (isVisible) resumeHourlyForecast();
+        else resetIdleTimer();
+      }
+      return;
+    }
+    stopIdleTimer();
+    clearScreenSleepShield();
+    if (!doorbellDialog || previous?.camera !== session.camera) {
+      removeDoorbellDialog();
+      void openDoorbellDialog(session.camera);
+    }
+    if (Number.isFinite(timeout)) {
+      doorbellTimer = window.setTimeout(() => {
+        if (!getHass()?.connection.connected) updateDoorbellSession(null);
+      }, timeout);
+    }
+  };
+
+  const subscribeDoorbell = async () => {
+    try {
+      await getHass()?.connection.subscribeMessage(({ session }) => {
+        if (session && session.id === dismissedDoorbellId) {
+          void sendDoorbellDismiss(session.id);
+          return;
+        }
+        dismissedDoorbellId = null;
+        updateDoorbellSession(session);
+      }, { type: "screensaver_overlay/subscribe_doorbell", client_id: clientId });
+    } catch (err) {
+      console.warn("screensaver-overlay could not subscribe to the doorbell", err);
+    }
+  };
+
   const render = () => {
     if (!content) {
       return;
@@ -1648,7 +1929,7 @@ if (!window.__screensaverOverlayComponentInstalled) {
   };
 
   const ensureOverlayRendered = () => {
-    if (!content?.childElementCount) {
+    if (!content?.childElementCount || (config && getHass() && !content.querySelector(".screen"))) {
       render();
     }
   };
@@ -1670,11 +1951,9 @@ if (!window.__screensaverOverlayComponentInstalled) {
   };
 
   const startVisibleTimers = async () => {
+    resumeHourlyForecast();
     await fetchCalendarEvents();
     showSensorValues = false;
-    if (isBlockVisible("show_hourly_forecast")) {
-      await subscribeHourlyForecast();
-    }
     await updateVisibleContent(false);
     startBackgroundCarousel();
     updateClock();
@@ -1808,6 +2087,7 @@ if (!window.__screensaverOverlayComponentInstalled) {
       startBackgroundCarousel();
       updateClock();
       releaseScreenSleepShieldAfterWake();
+      resumeHourlyForecast();
       const showVersion = overlayStateVersion;
       await notifyBackend("screensaver_overlay/overlay_shown");
       if (!isVisible || overlayStateVersion !== showVersion) {
@@ -1820,11 +2100,12 @@ if (!window.__screensaverOverlayComponentInstalled) {
   };
 
   const showOverlay = async () => {
-    if (!overlay || isVisible) {
+    if (!overlay || isVisible || doorbellSession) {
       return;
     }
 
     config = (await getConfig()) || config;
+    if (doorbellSession) return;
     if (!config) {
       stopIdleTimer();
       schedulePageAllowedCheck();
@@ -1945,6 +2226,7 @@ if (!window.__screensaverOverlayComponentInstalled) {
       window.clearTimeout(idleTimer);
       idleTimer = undefined;
     }
+    if (doorbellSession) return;
 
     if (!isCurrentPageAllowed()) {
       schedulePageAllowedCheck();
@@ -1985,6 +2267,7 @@ if (!window.__screensaverOverlayComponentInstalled) {
   };
 
   const handleInput = (event) => {
+    if (doorbellSession) return;
     if (isVisible) {
       if (event.type === "keydown") {
         dismissOverlayFromInput(event, { shield: false });
@@ -2009,6 +2292,7 @@ if (!window.__screensaverOverlayComponentInstalled) {
     await registerClient();
     config = (await getConfig()) || config;
     if (isVisible) {
+      resumeHourlyForecast();
       render();
       startBackgroundCarousel();
       updateClock();
@@ -2456,7 +2740,11 @@ if (!window.__screensaverOverlayComponentInstalled) {
     window.__screensaverOverlayComponentClientId = clientId;
     await registerClient();
     config = await getConfig();
+    getHass()?.connection?.addEventListener("ready", () => {
+      if (isVisible) void subscribeHourlyForecast({ restart: true });
+    });
     await startWakeEventSubscription();
+    void subscribeDoorbell();
     if (backendOverlayActive) {
       await restoreOverlayFromBackend();
     } else {

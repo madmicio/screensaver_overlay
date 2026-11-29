@@ -71,14 +71,12 @@ test("01:00 partly cloudy uses the moon-and-cloud SVG", () => {
   const forecast = sample("partlycloudy", false);
   const html = render([forecast]);
   assert.deepEqual(icons(html), ["partlycloudy-night"]);
+  assert.ok(html.includes(`src="${context.ASSET_BASE}/weather_icons/partlycloudy-night.svg"`));
   assert.match(html, /01:00/);
   assert.match(html, /alt="partlycloudy"/);
   assert.equal(forecast.condition, "partlycloudy");
   const asset = path.join(root, "www", "weather_icons", "partlycloudy-night.svg");
   assert.ok(fs.existsSync(asset));
-  assert.deepEqual(fs.readFileSync(asset), fs.readFileSync(path.join(
-    root, "www", "weather_icons", "now_icon", "partlycloudy-night.svg"
-  )));
 });
 
 test("daytime partly cloudy keeps the existing daylight icon", () => {

@@ -10,10 +10,12 @@ from uuid import uuid4
 
 import voluptuous as vol
 
+from homeassistant.auth.permissions.const import POLICY_READ
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 
 from .browser_store import (
     async_delete_browser_client,
@@ -30,6 +32,12 @@ from .const import (
     CONF_ADAPTIVE_CALIBRATION_LUX,
     DOMAIN,
     SIGNAL_BROWSER_CONFIG_UPDATED,
+)
+from .doorbell import (
+    DEFAULT_DOORBELL_TIMEOUT,
+    DOORBELL_CONFIG_KEYS,
+    DOORBELL_ENTITY_DOMAINS,
+    DOORBELL_SESSION_SIGNAL,
 )
 
 BACKGROUND_DIR_PARTS = ("www", "screensaver_overlay", "backgrounds")
@@ -386,6 +394,27 @@ def _clean_global_config(config: dict) -> dict:
             cleaned[key] = int(number) if number.is_integer() else number
             continue
         cleaned[key] = str(value or "").strip()
+    for key, domains in DOORBELL_ENTITY_DOMAINS.items():
+        entity_id = str(config.get(key) or "").strip()
+        if entity_id:
+            entity_id = cv.entity_id(entity_id)
+            if entity_id.split(".", 1)[0] not in domains:
+                raise vol.Invalid(f"Invalid entity domain for {key}")
+        cleaned[key] = entity_id
+    if cleaned["doorbell_presence_entity"] and (
+        cleaned["doorbell_presence_entity"] == cleaned["doorbell_trigger_entity"]
+    ):
+        raise vol.Invalid("Select different entities for the doorbell and outdoor presence")
+    timeout = config.get("doorbell_timeout")
+    if timeout in (None, ""):
+        timeout = DEFAULT_DOORBELL_TIMEOUT
+    try:
+        seconds = float(timeout)
+    except (ValueError, TypeError) as err:
+        raise vol.Invalid("Doorbell timeout must be a positive number of seconds") from err
+    if not seconds.is_integer() or not 1 <= seconds <= 86400 or isinstance(timeout, bool):
+        raise vol.Invalid("Doorbell timeout must be a whole number between 1 and 86400 seconds")
+    cleaned["doorbell_timeout"] = int(seconds)
     return cleaned
 
 
@@ -439,6 +468,51 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_delete_background_image)
     websocket_api.async_register_command(hass, websocket_overlay_shown)
     websocket_api.async_register_command(hass, websocket_overlay_hidden)
+    websocket_api.async_register_command(hass, websocket_subscribe_doorbell)
+    websocket_api.async_register_command(hass, websocket_dismiss_doorbell)
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "screensaver_overlay/subscribe_doorbell", vol.Required("client_id"): str}
+)
+@callback
+def websocket_subscribe_doorbell(hass: HomeAssistant, connection, msg) -> None:
+    """Subscribe to a browser's live view and return its current state."""
+    client_id = msg["client_id"].strip()
+    message_id = msg["id"]
+
+    @callback
+    def send(session: dict | None) -> None:
+        if session and not connection.user.permissions.check_entity(session["camera"], POLICY_READ):
+            session = None
+        connection.send_event(message_id, {"session": session})
+
+    connection.subscriptions[message_id] = async_dispatcher_connect(
+        hass, f"{DOORBELL_SESSION_SIGNAL}_{client_id}", send
+    )
+    connection.send_result(message_id)
+    runtime = _runtime_for_msg(hass, msg)
+    send(runtime.doorbell.current_session(client_id) if runtime else None)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "screensaver_overlay/dismiss_doorbell",
+        vol.Required("client_id"): str,
+        vol.Required("session_id"): str,
+    }
+)
+@callback
+def websocket_dismiss_doorbell(hass: HomeAssistant, connection, msg) -> None:
+    """Dismiss the live view for one browser."""
+    runtime = _runtime_for_msg(hass, msg)
+    if runtime:
+        runtime.doorbell.dismiss(
+            msg["client_id"].strip(),
+            msg["session_id"],
+            lambda camera: connection.user.permissions.check_entity(camera, POLICY_READ),
+        )
+    connection.send_result(msg["id"])
 
 
 @websocket_api.websocket_command(
@@ -451,7 +525,11 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
 async def websocket_get_config(hass: HomeAssistant, connection, msg) -> None:
     """Return Screensaver Overlay config to the frontend."""
     entries = [
-        _entry_payload(entry)
+        {
+            key: value
+            for key, value in _entry_payload(entry).items()
+            if key not in DOORBELL_CONFIG_KEYS
+        }
         for entry in hass.config_entries.async_entries(DOMAIN)
         if not entry.disabled_by
     ]
@@ -540,7 +618,14 @@ async def websocket_save_global_config(hass: HomeAssistant, connection, msg) -> 
         )
         return
 
-    options = _clean_global_config(msg["config"])
+    existing_doorbell = {
+        key: entry.options[key] for key in DOORBELL_CONFIG_KEYS if key in entry.options
+    }
+    try:
+        options = _clean_global_config({**existing_doorbell, **msg["config"]})
+    except vol.Invalid as err:
+        connection.send_error(msg["id"], "invalid_format", str(err))
+        return
     hass.config_entries.async_update_entry(entry, options=options)
     connection.send_result(msg["id"], {"config": _entry_payload(entry)})
 
@@ -585,6 +670,7 @@ async def websocket_save_browser_client(hass: HomeAssistant, connection, msg) ->
     if runtime:
         config = await _device_config_for_client(hass, msg.get("client_id"))
         await runtime.async_client_config_updated(msg.get("client_id"), config)
+        await runtime.async_refresh_doorbell()
     async_dispatcher_send(hass, SIGNAL_BROWSER_CONFIG_UPDATED)
     connection.send_result(msg["id"], {"browser_config": browser_data})
 
@@ -663,6 +749,7 @@ async def websocket_delete_browser_client(
     runtime = _runtime_for_msg(hass, msg)
     if runtime:
         await runtime.async_client_removed(msg.get("client_id"))
+        await runtime.async_refresh_doorbell()
     async_dispatcher_send(hass, SIGNAL_BROWSER_CONFIG_UPDATED)
     connection.send_result(msg["id"], {"browser_config": browser_data})
 

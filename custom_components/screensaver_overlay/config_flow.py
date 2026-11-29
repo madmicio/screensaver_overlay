@@ -46,6 +46,7 @@ from .const import (
     DEFAULT_WEATHER_ICON_SIZE,
     DOMAIN,
 )
+from .doorbell import DOORBELL_CONFIG_KEYS
 
 
 def _normalize_path(path: str) -> str:
@@ -364,6 +365,9 @@ class ScreensaverOverlayOptionsFlow(config_entries.OptionsFlow):
                 user_input.get(CONF_STATUS_ICON_ENTITIES, []),
                 existing.get(CONF_STATUS_ICON_ENTITIES, []),
             )
+            for key in DOORBELL_CONFIG_KEYS:
+                if key in existing:
+                    user_input[key] = existing[key]
             return self.async_create_entry(title="", data=user_input)
 
         config_entry = self._config_entry or getattr(self, "config_entry", None)

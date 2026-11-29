@@ -225,6 +225,14 @@ The custom icon only changes the icon shown by the screensaver. It does not modi
 
 `expose_binary_sensor` creates a dedicated binary sensor for the selected browser. The sensor turns `on` only while that specific browser is showing the screensaver and turns `off` when the overlay is hidden.
 
+#### Doorbell
+
+In the global panel settings, select the doorbell press entity and a live `camera` entity. Use a binary sensor that switches from `off` to `on`, or an event entity that emits `ring`. The doorbell view is off by default. Turn on **Show doorbell on this browser** for each target tablet or browser.
+
+The live view opens over the screensaver or the current dashboard and keeps the current page. If the display is off, the integration uses the browser's configured screen switch or Fully Kiosk Remote Admin to wake it.
+
+The optional outdoor presence sensor closes the live view when a detected visitor leaves. The fallback timeout applies when the sensor is omitted, unavailable, or has yet to confirm presence. It defaults to 60 seconds. The **Close** button also returns to the previous view. After testing the new live view, disable any old automation that opens the doorbell on the same tablet. If you use Fully Kiosk, turn off its native screensaver timer to let Screensaver Overlay handle inactivity.
+
 #### Dashboard Limits
 
 You can restrict the screensaver to a list of dashboard paths. If the current dashboard is not included, the overlay will not start on that browser.
@@ -262,7 +270,9 @@ Recommended background image specifications:
 
 JPEG is also acceptable when WebP is not available; use about `75-85` quality. For carousel and fade usage, image dimensions matter as much as the format: avoid files much larger than the real tablet resolution.
 
-#### Hourly Forecast Background
+#### Hourly Forecast
+
+The hourly bar uses the configured weather entity. If a forecast update is empty or the connection drops, the overlay keeps the last valid hours until they expire. It retries when the browser reconnects or the display wakes and the forecast needs refreshing. The full screensaver replaces the temporary clock once Home Assistant provides its configuration.
 
 The lower hourly forecast bar has a configurable background opacity:
 
@@ -743,6 +753,14 @@ L'icona custom cambia solo l'icona mostrata dallo screensaver. Non modifica l'en
 
 `expose_binary_sensor` crea un binary sensor dedicato per il browser selezionato. Il sensore va `on` solo mentre quello specifico browser mostra lo screensaver e torna `off` quando l'overlay viene nascosto.
 
+#### Videocitofono
+
+Nelle impostazioni globali del pannello, seleziona l'entità della suonata e una telecamera per il live. Puoi usare un sensore binario che passa da `off` a `on` o un'entità evento che emette `ring`. Il videocitofono è disattivato di default. Attiva **Mostra il videocitofono su questo browser** per ogni tablet o browser interessato.
+
+Il live si apre sopra lo screensaver o la dashboard mantenendo la pagina corrente. Se lo schermo è spento, il componente lo risveglia tramite lo switch o Fully Kiosk Remote Admin già configurato per quel browser.
+
+Il sensore di presenza esterno facoltativo chiude il live quando il visitatore rilevato si allontana. Se il sensore manca, è indisponibile o la presenza deve ancora essere confermata, si applica il timeout di riserva di 60 secondi, configurabile dal pannello. Puoi anche usare **Chiudi** per tornare alla schermata precedente. Dopo aver provato il live, disattiva l'eventuale automazione precedente che apre il campanello sullo stesso tablet. Se usi Fully Kiosk, disattiva il timer del suo salvaschermo per affidare l'inattività a Screensaver Overlay.
+
 #### Limitazione dashboard
 
 Puoi limitare lo screensaver a una lista di percorsi dashboard. Se la dashboard corrente non e inclusa, l'overlay non parte su quel browser.
@@ -780,7 +798,9 @@ Specifiche consigliate per le immagini di sfondo:
 
 JPEG va bene se non puoi usare WebP; usa qualita circa `75-85`. Per carosello e fade conta anche la dimensione: evita immagini molto piu grandi della risoluzione reale del tablet.
 
-#### Sfondo Meteo Orario
+#### Meteo orario
+
+La fascia oraria usa l'entità meteo configurata. Se un aggiornamento è vuoto o cade la connessione, l'overlay conserva le ultime ore valide fino alla loro scadenza. Ritenta quando il browser si riconnette o quando lo schermo si risveglia e le previsioni vanno aggiornate. Lo screensaver completo sostituisce l'orologio provvisorio appena Home Assistant fornisce la configurazione.
 
 La barra inferiore del meteo orario ha opacita dello sfondo configurabile:
 

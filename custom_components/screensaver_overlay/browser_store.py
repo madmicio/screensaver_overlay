@@ -323,6 +323,7 @@ def _normalize_data(data: dict[str, Any] | None) -> dict[str, Any]:
             "name": str(client.get("name") or client.get("default_name") or client_id),
             "default_name": str(client.get("default_name") or client_id),
             "enabled": bool(client.get("enabled", False)),
+            "doorbell_enabled": client.get("doorbell_enabled") is True,
             "expose_binary_sensor": bool(client.get("expose_binary_sensor", False)),
             "last_seen": client.get("last_seen"),
             "last_path": client.get("last_path"),
@@ -382,6 +383,7 @@ async def async_register_browser_client(
         "name": existing.get("name") or default_name,
         "default_name": default_name,
         "enabled": bool(existing.get("enabled", default_enabled)),
+        "doorbell_enabled": existing.get("doorbell_enabled") is True,
         "expose_binary_sensor": bool(existing.get("expose_binary_sensor", False)),
         "last_seen": _utc_now(),
         "last_path": client.get("path") or existing.get("last_path"),
@@ -419,6 +421,7 @@ def build_effective_config(
     browser_data: dict[str, Any],
     client_id: str | None,
     include_device_config: bool = False,
+    allow_disabled_client: bool = False,
 ) -> dict[str, Any] | None:
     """Build the effective config for a specific browser."""
     client_id = _normalize_client_id(client_id)
@@ -426,13 +429,13 @@ def build_effective_config(
     clients = browser_data.get("clients", {})
     client = clients.get(client_id) if client_id else None
 
-    if client and not client.get("enabled", False):
-        return None
-
-    if settings.get("restrict_to_enabled_clients") and not (
-        client and client.get("enabled", False)
-    ):
-        return None
+    if not allow_disabled_client:
+        if client and not client.get("enabled", False):
+            return None
+        if settings.get("restrict_to_enabled_clients") and not (
+            client and client.get("enabled", False)
+        ):
+            return None
 
     config = {
         key: value
@@ -496,6 +499,8 @@ async def async_save_browser_client_config(
 
     existing["name"] = str(client_config.get("name") or existing.get("name") or client_id)
     existing["enabled"] = bool(client_config.get("enabled", False))
+    if "doorbell_enabled" in client_config:
+        existing["doorbell_enabled"] = client_config["doorbell_enabled"] is True
     existing["expose_binary_sensor"] = bool(
         client_config.get("expose_binary_sensor", False)
     )
