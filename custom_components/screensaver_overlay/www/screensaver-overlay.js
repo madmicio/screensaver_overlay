@@ -2099,13 +2099,16 @@ if (!window.__screensaverOverlayComponentInstalled) {
     await restoreOverlayFromBackend();
   };
 
-  const showOverlay = async () => {
+  const showOverlay = async (triggeringTimer) => {
     if (!overlay || isVisible || doorbellSession) {
       return;
     }
 
-    config = (await getConfig()) || config;
-    if (doorbellSession) return;
+    const updatedConfig = await getConfig();
+    if (isVisible || doorbellSession) return;
+    if (triggeringTimer !== undefined && triggeringTimer !== idleTimer) return;
+
+    config = updatedConfig || config;
     if (!config) {
       stopIdleTimer();
       schedulePageAllowedCheck();
@@ -2117,6 +2120,7 @@ if (!window.__screensaverOverlayComponentInstalled) {
       return;
     }
 
+    stopIdleTimer();
     isVisible = true;
     const showVersion = ++overlayStateVersion;
     setStoredOverlayActive(true);
@@ -2222,10 +2226,7 @@ if (!window.__screensaverOverlayComponentInstalled) {
   };
 
   const resetIdleTimer = () => {
-    if (idleTimer !== undefined) {
-      window.clearTimeout(idleTimer);
-      idleTimer = undefined;
-    }
+    stopIdleTimer();
     if (doorbellSession) return;
 
     if (!isCurrentPageAllowed()) {
@@ -2241,7 +2242,8 @@ if (!window.__screensaverOverlayComponentInstalled) {
     stopPageAllowedCheck();
     const timeout = Number(config?.overlay_idle_timeout || DEFAULT_IDLE_TIMEOUT) * 1000;
     console.debug("screensaver-overlay idle timer set", timeout);
-    idleTimer = window.setTimeout(showOverlay, timeout);
+    const timer = window.setTimeout(() => showOverlay(timer), timeout);
+    idleTimer = timer;
   };
 
   const dismissOverlayFromInput = (event, { shield = true } = {}) => {
@@ -2756,17 +2758,18 @@ if (!window.__screensaverOverlayComponentInstalled) {
       resetIdleTimer();
     }
     console.debug("screensaver-overlay installed", { hasConfig: !!config, config });
-    window.__screensaverOverlayComponentShow = showOverlay;
+    window.__screensaverOverlayComponentShow = () => showOverlay();
     window.__screensaverOverlayComponentHide = hideOverlay;
     window.__screensaverOverlayComponentRefreshConfig = refreshConfig;
     window.__screensaverOverlayComponentDashboardPaths = getDashboardPaths;
     window.__screensaverOverlayComponentIsPageAllowed = isCurrentPageAllowed;
     window.__screensaverOverlayComponentRecoverAfterWake = recoverOverlayAfterWake;
 
-    window.addEventListener("pointerdown", handleInput, { passive: true });
-    window.addEventListener("touchstart", handleInput, { passive: true });
-    window.addEventListener("keydown", handleInput, { passive: false });
-    window.addEventListener("wheel", handleInput, { passive: true });
+    const activityOptions = { capture: true, passive: true };
+    for (const eventName of ["pointerdown", "pointerup", "touchstart", "touchmove", "touchend", "wheel"]) {
+      window.addEventListener(eventName, handleInput, activityOptions);
+    }
+    window.addEventListener("keydown", handleInput, { capture: true });
     window.addEventListener("screensaver-overlay-location-changed", handleLocationChanged);
     window.addEventListener("focus", () => handleFrontendResume("focus"));
     window.addEventListener("pageshow", () => handleFrontendResume("pageshow"));
